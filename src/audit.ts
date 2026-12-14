@@ -4,8 +4,10 @@ import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Browser, Page } from 'puppeteer-core';
-import { hasSession, login, newContext, SIGN_IN_SHOWN, useSession, type Session } from './session';
-import type { Measurement } from './measure';
+import { hasSession, login, newContext, SIGN_IN_SHOWN, useColorScheme, useSession, type ColorScheme, type Session } from './session';
+import type { Measurement, Raw } from './measure';
+import { siteFiles } from './robots';
+export { robotsDisallows } from './robots';
 import { buildReport, type Report } from './report';
 import { runProbes } from './probes';
 import { analyzePng, backgroundLuminance } from './pixels-node';
@@ -28,6 +30,16 @@ export class BlockedError extends Error {
     this.name = 'BlockedError';
   }
 }
+
+/** Share of a 10x10 grid (cell centres) over the viewport whose topmost element sits in a fixed-position layer. */
+const COVERED = `(() => {
+  let hit = 0;
+  for (let i = 0; i < 10; i++) for (let j = 0; j < 10; j++) {
+    let e = document.elementFromPoint((i + 0.5) * innerWidth / 10, (j + 0.5) * innerHeight / 10);
+    for (; e && e !== document.body && e !== document.documentElement; e = e.parentElement) if (getComputedStyle(e).position === 'fixed') { hit++; break; }
+  }
+  return hit / 100;
+})()`;
 const BLOCKED = `(() => {
   const body = document.body ? document.body.innerText : '';
   // Walls are short pages; a long page that mentions "captcha" or "access denied" is content, not a wall.
@@ -66,6 +78,8 @@ export interface AuditOptions {
   login?: string;
   /** Called with the session a login script made, for example to save it. */
   onSession?: (session: Session) => void;
+  /** The colour scheme pages are told the visitor prefers. Default light, whatever the operating system is set to. */
+  colorScheme?: ColorScheme;
 }
 
 const VIEWPORTS = {
@@ -91,19 +105,27 @@ async function measureAt(browser: Browser, url: string, at: 'desktop' | 'mobile'
       await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 150, downloadThroughput: (1.6 * 1024 * 1024) / 8, uploadThroughput: (750 * 1024) / 8 });
       await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
     }
-    const res = await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 }).catch((e) => { if (!/timeout/i.test(String(e)) || page.url() === 'about:blank') throw e; return null; });
+    let navFailure = '';
+    page.on('requestfailed', (r) => { if (r.isNavigationRequest() && r.frame() === page.mainFrame()) navFailure = r.failure()?.errorText ?? ''; });
+    const res = await page.goto(url, { waitUntil: 'networkidle2', timeout: 60000 }).catch((e) => { if (!/timeout/i.test(String(e)) || page.url() === 'about:blank') throw new Error(`Could not load ${url}: ${String(e instanceof Error ? e.message : e).replace(/ at \S+$/, '')}`); return null; });
     await new Promise((r) => setTimeout(r, settle));
     if (cdp) { await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 }); await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }); }
-    if (/^(chrome-error:|about:blank)/.test(page.url())) throw new Error(`Could not load ${url}`);
+    // A wall that answers 403 with an empty body leaves Chrome on its own error page: report the status, not a failed load.
+    if (res && [401, 403, 429, 503].includes(res.status()) && /^chrome-error:/.test(page.url())) throw new BlockedError(url, `the site answered ${res.status()}`);
+    if (/^(chrome-error:|about:blank)/.test(page.url())) throw new Error(`Could not load ${url}${navFailure ? `: ${navFailure}` : ''}`);
     if (hasSession(browser) && page.url().split('#')[0] !== url.split('#')[0] && (await page.evaluate(SIGN_IN_SHOWN))) throw new Error(`The session did not hold: ${url} went to ${page.url()}, which asks to sign in. Renew the session file or check the login script.`);
     const why = (await page.evaluate(BLOCKED)) as string;
     if (why || (res && [401, 403, 429, 503].includes(res.status()))) throw new BlockedError(url, why || `the site answered ${res!.status()}`);
     await page.evaluate(axeScript());
     await page.evaluate(pageScript());
     await page.evaluate(() => scrollTo(0, 0));
+    // A fixed layer over most of the first screen (an interstitial ad, a full-screen consent wall) means the screenshot
+    // shows the layer, not the page: sample a 10x10 grid and look for a fixed-position element on top.
+    const covered = at === 'desktop' ? ((await page.evaluate(COVERED).catch(() => 0)) as number) : 0;
     const shot = at === 'desktop' ? await page.screenshot({ type: 'png' }) : null;
     const nav = at === 'desktop' ? ((await page.evaluate(NAV_SIGNATURE).catch(() => null)) as NavSignature | null) : null;
     const m = (await page.evaluate((a) => (window as unknown as { __uxgauges: { measure: (a: string) => Promise<Measurement> } }).__uxgauges.measure(a), at)) as Measurement;
+    if (at === 'desktop') { const f = await siteFiles(page.url()); Object.assign(m.values, f.values); Object.assign(m.errors, f.errors); }
     if (shot && m.contrastUnsure?.length && !m.errors['l.contrast']) {
       // Text over images and gradients: screenshot with that text made transparent, then the text colour against the
       // 10th, 50th and 90th percentile of what is behind it; the worst of the three decides.
@@ -140,7 +162,11 @@ async function measureAt(browser: Browser, url: string, at: 'desktop' | 'mobile'
       zoom = (await page.evaluate(() => (window as unknown as { __uxgauges: { measure: (a: string) => Promise<Measurement> } }).__uxgauges.measure('zoom')).catch(() => null)) as Measurement | null;
       await page.setViewport(VIEWPORTS.desktop);
     }
-    if (shot && pixels) {
+    if (shot && pixels && covered >= 0.8) {
+      // Measured twice on bbc.com/news, the clutter metrics read 0.59% and 4.14% contour density: once an empty
+      // backdrop, once a full-screen video ad. Neither is the page.
+      for (const id of PIXEL_RULES) m.errors[id] = `not measured: a fixed layer covered ${Math.round(covered * 100)}% of the first screen when it was captured`;
+    } else if (shot && pixels) {
       try { Object.assign(m.values, pixelValues(analyzePng(shot, VIEWPORTS[at].width))); }
       catch (e) { for (const id of PIXEL_RULES) m.errors[id] = `pixel metrics failed: ${e instanceof Error ? e.message : String(e)}`; }
     }
@@ -156,6 +182,7 @@ export async function audit(url: string, opts: AuditOptions = {}): Promise<Repor
   if (!opts.browser && !executablePath) throw new Error('Chrome not found. Set CHROME_PATH to a Chrome or Chromium binary.');
   const browser = opts.browser ?? (await puppeteer.launch({ executablePath, headless: true, args: LAUNCH_ARGS }));
   try {
+    useColorScheme(browser, opts.colorScheme ?? 'light');
     const session = opts.login ? await login(browser, opts.login, url, opts.session) : opts.session;
     if (opts.login && session) opts.onSession?.(session);
     useSession(browser, session);

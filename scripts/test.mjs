@@ -136,11 +136,41 @@ check('stats: PPI interval is narrower than labels alone when the tool is good',
   check('scan: findings carry lines and SARIF regions', () => { const f = r.findings.find((x) => x.rule === 'h7.tab-order'); assert.equal(f.line, 8); assert.equal(scanSarif(r).runs[0].results.find((x) => x.ruleId === 'h7.tab-order').locations[0].physicalLocation.region.startLine, 8); });
 }
 
+// robots.txt reading for the agent checks (RFC 9309)
+{
+  const { robotsDisallows: rd } = await import('../dist/index.mjs');
+  const txt = 'User-agent: *\nDisallow: /private\nAllow: /private/open\n\nUser-agent: GPTBot\nUser-agent: CCBot\nDisallow: /\n\nUser-agent: ClaudeBot\nDisallow: /*.pdf$\n';
+  check('robots: a named group wins over *', () => { assert.equal(rd(txt, 'GPTBot', '/'), true); assert.equal(rd(txt, 'CCBot', '/a'), true); assert.equal(rd(txt, 'PerplexityBot', '/'), false); });
+  check('robots: the longest rule wins, allow wins a tie', () => { assert.equal(rd(txt, 'Claude-User', '/private/x'), true); assert.equal(rd(txt, 'Claude-User', '/private/open/x'), false); });
+  check('robots: wildcards and end anchors', () => { assert.equal(rd(txt, 'ClaudeBot', '/doc.pdf'), true); assert.equal(rd(txt, 'ClaudeBot', '/doc.pdf?x'), false); assert.equal(rd(txt, 'ClaudeBot', '/private'), false); });
+  const t2 = 'User-agent: GPTBot\nDisallow: /a\n\nSitemap: https://x/s.xml\n\nUser-agent: GPTBot\nDisallow: /b\n\nUser-agent: *\nUser-agent: CCBot\nSitemap: https://x/t.xml\nDisallow: /search?q=\nDisallow: /pay$ment\n\nUser-agent: ClaudeBot\nDisallow:\n';
+  check('robots: every group naming the agent applies', () => { assert.equal(rd(t2, 'GPTBot', '/a'), true); assert.equal(rd(t2, 'GPTBot', '/b'), true); assert.equal(rd(t2, 'GPTBot', '/c'), false); });
+  check('robots: a Sitemap line between user-agent lines keeps the group', () => assert.equal(rd(t2, 'CCBot', '/search?q=x'), true));
+  check('robots: the query counts, a $ inside a pattern is literal, an empty Disallow allows', () => { assert.equal(rd(t2, 'PerplexityBot', '/search?q=x'), true); assert.equal(rd(t2, 'PerplexityBot', '/search'), false); assert.equal(rd(t2, 'PerplexityBot', '/pay$ment'), true); assert.equal(rd(t2, 'PerplexityBot', '/payment'), false); assert.equal(rd(t2, 'ClaudeBot', '/anything'), false); });
+  // Site files: not found and could not be read are told apart; a robots.txt sent as text/html is still read.
+  const { siteFiles: sf } = await import('../dist/robots.mjs');
+  const files = createServer((req, res) => {
+    const host = req.headers.host ?? '';
+    if (req.url === '/llms.txt') { res.statusCode = host.startsWith('127.') ? 403 : 404; res.end('no'); return; }
+    if (req.url === '/robots.txt') { res.setHeader('content-type', 'text/html'); res.end('User-agent: ClaudeBot\nDisallow: /\n'); return; }
+    res.end('');
+  }).listen(0);
+  const port = files.address().port;
+  const viaIp = await sf(`http://127.0.0.1:${port}/page`), viaName = await sf(`http://localhost:${port}/page`);
+  files.close();
+  check('site files: a 403 is "could not be read", an error, not "not found"', () => { assert.ok(/could not be read \(HTTP 403\)/.test(viaIp.errors['a.llms-txt'] ?? ''), JSON.stringify(viaIp)); assert.equal(viaIp.values['a.llms-txt'], undefined); });
+  check('site files: a 404 is "not found"', () => { assert.equal(viaName.values['a.llms-txt'].value, 0); assert.ok(/not found/.test(viaName.values['a.llms-txt'].evidence[0])); });
+  check('site files: a robots.txt sent as text/html is read', () => { assert.equal(viaIp.values['a.robots-agents'].value, 1, JSON.stringify(viaIp.values['a.robots-agents'])); assert.ok(/ClaudeBot/.test(viaIp.values['a.robots-agents'].evidence[0])); });
+}
+
 // fixtures through Chrome
 const fixesMod = await import('../dist/index.mjs');
+const hung = [];
 const server = createServer((req, res) => {
   const name = req.url.split('?')[0].replace(/^\/fixtures\//, '');
-  try { res.setHeader('content-type', 'text/html'); if (name.startsWith('review')) res.setHeader('content-security-policy', "connect-src 'self'; default-src 'self' 'unsafe-inline' data:"); res.end(readFileSync(`scripts/fixtures/${name}`)); } catch { res.statusCode = 404; res.end('<!doctype html><title>Not found</title><p>Not found</p>'); }
+  if (name === 'walled') { res.statusCode = 403; res.end(); return; } // an empty 403: Chrome shows its own error page
+  if (name === 'hang.png') { hung.push(res); return; } // never answered: the page's load event never fires
+  try { res.setHeader('content-type', name.endsWith('.txt') ? 'text/plain' : 'text/html'); if (name.startsWith('review')) res.setHeader('content-security-policy', "connect-src 'self'; default-src 'self' 'unsafe-inline' data:"); res.end(readFileSync(`scripts/fixtures/${name}`)); } catch { res.statusCode = 404; res.end('<!doctype html><title>Not found</title><p>Not found</p>'); }
 }).listen(0);
 const base = `http://127.0.0.1:${server.address().port}/fixtures/`;
 const byId = (rep) => Object.fromEntries(rep.heuristics.flatMap((h) => h.rules).map((r) => [r.rule.id, r]));
@@ -334,6 +364,41 @@ try {
   check('probe: both forms show an error', () => assert.equal(pr['h9.error-shown'].value, 1, show('h9.error-shown')));
   check('probe: only the good form places its error by the field', () => assert.equal(pr['h9.error-placed'].value, 0.5, show('h9.error-placed')));
   check('probe: the bad form loses what was typed', () => assert.equal(pr['h9.error-kept'].value, 0.5, show('h9.error-kept')));
+  // A page whose load event never fires: the probes must still finish inside their limit (edition.cnn.com in the retest).
+  const hg = await audit(base + 'hang.html', { settle: 300, mobile: false, pages: false });
+  const hgRule = (id) => hg.heuristics.flatMap((h) => h.rules).find((r) => r.rule.id === id);
+  check('probe: a page whose load event never fires is still probed', () => { const r = hgRule('h1.response-time'); assert.notEqual(r.status, 'error', r.error); assert.equal(r.n, 3, JSON.stringify(r)); });
+  // A fixed layer over the first screen: the clutter metrics would measure the layer, so they are not reported.
+  const ist = await audit(base + 'interstitial.html', { settle: 200, mobile: false, probes: false, pages: false });
+  check('pixels: a full-screen fixed layer stops the clutter metrics, with the reason', () => { const r = ist.heuristics.flatMap((h) => h.rules).find((x) => x.rule.id === 'h8.contour-density'); assert.equal(r.status, 'error', JSON.stringify(r)); assert.ok(/fixed layer covered 100%/.test(r.error), r.error); });
+  // Agent experience: names, roles, structured data, llms.txt and robots.txt (served at the fixture server's root).
+  const ag = byId(await audit(base + 'agents.html', { settle: 200, mobile: false, probes: false, pages: false }));
+  check('agents: the icon-only button has no accessible name', () => { assert.ok(ag['a.control-names'].value > 0, JSON.stringify(ag['a.control-names'])); assert.ok(ag['a.control-names'].evidence.some((e) => /^button.*no accessible name/.test(e)), JSON.stringify(ag['a.control-names'])); });
+  check('agents: an unlabelled select and textarea are unnamed whatever they contain; a bare submit is named', () => { const ev = ag['a.control-names'].evidence.join(' | '); assert.ok(/select#qty/.test(ev) && /textarea#note/.test(ev), ev); assert.ok(!/input/.test(ev), ev); });
+  check('agents: a link named by ::after content and a link in a skipped content-visibility section are named; an icon-font glyph and visibility:hidden text are not names', () => { const ev = ag['a.control-names'].evidence.join(' | '); assert.ok(!/#backlink|#cvlink/.test(ev), ev); assert.ok(/#iconfont/.test(ev) && /#hiddentext/.test(ev), ev); });
+  const [lightRep, darkRep] = await Promise.all([audit(base + 'dark-theme.html', { settle: 100, mobile: false, probes: false, pages: false, pixels: false }), audit(base + 'dark-theme.html', { settle: 100, mobile: false, probes: false, pages: false, pixels: false, colorScheme: 'dark' })]);
+  check('colour scheme: light by default whatever the system is set to; dark when asked', () => { const l = byId(lightRep)['l.contrast'], d = byId(darkRep)['l.contrast']; assert.equal(l.value, 0, JSON.stringify(l)); assert.ok(d.value > 0, JSON.stringify(d)); });
+  const walled = await audit(base + 'walled', { settle: 100, mobile: false, probes: false, pages: false }).then(() => 'measured', (e) => e);
+  check('load: an empty 403 is reported as an access wall, not as a failed load', () => assert.ok(/access wall.*answered 403/.test(String(walled?.message ?? walled)), String(walled?.message ?? walled)));
+  const closedPort = await new Promise((r) => { const t = createServer().listen(0, () => { const { port } = t.address(); t.close(() => r(port)); }); });
+  const refused = await audit(`http://127.0.0.1:${closedPort}/`, { settle: 100, mobile: false, probes: false, pages: false }).then(() => 'measured', (e) => e);
+  check('load: a page that cannot be reached says why', () => assert.ok(/Could not load http:\/\/127\.0\.0\.1:\d+\/: net::ERR_CONNECTION_REFUSED/.test(String(refused?.message ?? refused)), String(refused?.message ?? refused)));
+  const agm = (await audit(base + 'agents-modal.html', { settle: 200, mobile: false, probes: false, pages: false }));
+  check('agents: a modal dialog hiding the page is reported, not measured as the page', () => { const r = byId(agm)['a.control-names'], e = r.error ?? JSON.stringify(r); assert.ok(/modal dialog.*hid 5 of 7 controls/.test(e), e); });
+  check('agents: a pointer overlay under a stretched card link is not counted', () => assert.ok(!ag['a.semantic-controls'].evidence.some((e) => /overlay/.test(e)), JSON.stringify(ag['a.semantic-controls'])));
+  check('agents: the same card below the first screen is not counted either', () => assert.ok(!ag['a.semantic-controls'].evidence.some((e) => /overlay-far/.test(e)), JSON.stringify(ag['a.semantic-controls'])));
+  check('agents: a clickable image outside a link has no control role', () => assert.ok(ag['a.semantic-controls'].evidence.some((e) => /^img/.test(e)), JSON.stringify(ag['a.semantic-controls'])));
+  check('agents: the clickable div has no control role', () => assert.ok(ag['a.semantic-controls'].evidence.some((e) => /Save for later/.test(e)), JSON.stringify(ag['a.semantic-controls'])));
+  check('agents: JSON-LD and every microdata type are read', () => { const e = ag['a.structured-data'].evidence[0]; assert.ok(/Product/.test(e) && /Offer/.test(e) && /Event/.test(e) && /Thing/.test(e), e); assert.equal(ag['a.structured-data'].value, 4, e); });
+  check('agents: llms.txt is found', () => assert.equal(ag['a.llms-txt'].value, 1, JSON.stringify(ag['a.llms-txt'])));
+  check('agents: robots.txt disallows GPTBot only', () => { assert.equal(ag['a.robots-agents'].value, 1, JSON.stringify(ag['a.robots-agents'])); assert.ok(/GPTBot/.test(ag['a.robots-agents'].evidence[0])); });
+  // A carousel slide drawn long after load is not the page's largest contentful paint.
+  const lc = byId(await audit(base + 'lcp-carousel.html', { settle: 9000, probes: false, pages: false }));
+  check('p.lcp: a larger slide drawn more than 5 s after load is left out', () => { assert.ok(lc['p.lcp'].value < 2, JSON.stringify(lc['p.lcp'])); assert.ok(lc['p.lcp'].evidence.some((e) => /left out/.test(e)), JSON.stringify(lc['p.lcp'])); });
+  // A control that reloads the page mid-probe (a locale switch) is skipped, not turned into an error for every rule.
+  const rl = await audit(base + 'reload.html', { settle: 300, mobile: false, pages: false });
+  const rlById = byId(rl);
+  check('probe: a control that reloads the page is skipped, the others are measured', () => { const e = rl.heuristics.flatMap((h) => h.rules).find((r) => r.rule.id === 'h3.escape'); assert.notEqual(e.status, 'error', e.error); assert.equal(rlById['h3.escape'].n, 1, JSON.stringify(e)); assert.equal(rlById['h3.escape'].value, 1, JSON.stringify(e)); });
   // The guard against a page that tries every way out: nothing it does may reach the server.
   {
     const seen = [];
@@ -392,7 +457,7 @@ try {
     rmSync(dir, { recursive: true, force: true });
   }
   check('H9 is measured on a page with a form', () => assert.notEqual(bad.heuristics.find((h) => h.id === 'H9').score, null));
-} finally { server.close(); }
+} finally { for (const r of hung) r.destroy(); server.closeAllConnections?.(); server.close(); }
 check('plugin: its skill is the published one, and its hook passes the exit code through', () => {
   assert.equal(readFileSync('plugin/skills/ux-heuristics/SKILL.md', 'utf8'), readFileSync('skill/SKILL.md', 'utf8'));
   const cmd = JSON.parse(readFileSync('plugin/hooks/hooks.json', 'utf8')).hooks.PostToolUse[0].hooks[0].command;

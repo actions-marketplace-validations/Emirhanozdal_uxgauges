@@ -1026,9 +1026,19 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
 
   // ── Performance
   rule('p.lcp', () => {
-    const last = lcpEntries[lcpEntries.length - 1] as (PerformanceEntry & { element?: Element; size?: number }) | undefined;
+    type Lcp = PerformanceEntry & { element?: Element; size?: number };
+    // Candidates count until 5 s after the load event, as a lab trace ends once the page has been quiet for a while:
+    // a larger element drawn later (the next slide of a carousel, content swapped in on a timer) is not the main content
+    // arriving, and a visitor would usually have scrolled or tapped by then, which ends LCP in the browser.
+    const loaded = (performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined)?.loadEventEnd ?? 0;
+    const window_ = loaded > 0 ? loaded + 5000 : Infinity;
+    const inTime = (lcpEntries as Lcp[]).filter((e) => e.startTime <= window_);
+    const last = inTime[inTime.length - 1] ?? (lcpEntries[0] as Lcp | undefined);
     if (!last) return null;
-    return { value: Math.round(last.startTime / 10) / 100, evidence: [`${last.element ? say(last.element) : 'the largest element'} drawn at ${Math.round(last.startTime)} ms (one load on slow 4G with a CPU four times slower)`] };
+    const late = (lcpEntries as Lcp[]).filter((e) => e.startTime > window_);
+    const evidence = [`${last.element ? say(last.element) : 'the largest element'} drawn at ${Math.round(last.startTime)} ms (one load on slow 4G with a CPU four times slower)`];
+    if (late.length) { const l = late[late.length - 1]; evidence.push(`${l.element ? say(l.element) : 'a larger element'} drawn later, at ${Math.round(l.startTime)} ms, more than 5 s after the load event, is left out`); }
+    return { value: Math.round(last.startTime / 10) / 100, evidence };
   });
   rule('p.cls', () => {
     // Largest session window: shifts less than 1 s apart, at most 5 s long, without recent input.
@@ -1078,6 +1088,117 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
     for (const t of textItems) for (const m of t.nodes.map((n) => n.data).join(' ').matchAll(/\b(19[9]\d|20\d\d)\b/g)) { const y = +m[1]; if (y <= now && y > newest) { newest = y; where = t.el; } }
     if (!newest) return null;
     return { value: now - newest, evidence: [`newest year on the page: ${newest}${where ? ` in ${say(where)}` : ''}`] };
+  });
+
+  // ── Agent experience: what a browser agent reads (the accessibility tree) and what it can act on.
+  const ROLE_CONTROL = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], [role=checkbox], [role=radio], [role=switch], [role=tab], [role=menuitem], [role=menuitemcheckbox], [role=menuitemradio], [role=option], [role=combobox], [role=textbox], [role=searchbox], [role=slider], [role=spinbutton], [contenteditable=true]';
+  /**
+   * Accessible name, simplified from Accessible Name and Description Computation 1.2: aria-labelledby, aria-label, then
+   * by kind. Fields (input, select, textarea and the textbox-like roles) take their name from labels, never from what
+   * they contain; buttons, links and the other roles that allow it take it from their content.
+   */
+  const NO_NAME_FROM_CONTENT = /^(textbox|searchbox|combobox|listbox|slider|spinbutton)$/;
+  /**
+   * Name from content when innerText has none: innerText is empty for content that content-visibility skips (off
+   * screen) and leaves out CSS generated content, both of which the accessibility tree keeps. Walks the subtree,
+   * leaving out display:none, visibility:hidden and aria-hidden parts, and adds ::before and ::after strings. Icon-font
+   * glyphs (private use characters) are not a name: they read as nothing.
+   */
+  const pseudo = (n: Element, which: '::before' | '::after') => {
+    const c = getComputedStyle(n, which).content;
+    if (!c || c === 'none' || c === 'normal') return '';
+    const strings = [...c.matchAll(/"((?:[^"\\]|\\.)*)"/g)].map((m) => m[1].replace(/\\(.)/g, '$1')).join('');
+    return strings || (/counters?\(/.test(c) ? '#' : '');
+  };
+  const nameFromContent = (el: Element): string => {
+    const walk = (n: Node): string => {
+      if (n.nodeType === Node.TEXT_NODE) return (n as Text).data;
+      if (n.nodeType !== Node.ELEMENT_NODE) return '';
+      const e = n as Element;
+      if (e !== el && e.getAttribute('aria-hidden') === 'true') return '';
+      const cs = getComputedStyle(e);
+      if (cs.display === 'none') return '';
+      const own = e !== el && e.getAttribute('aria-label');
+      if (own && clean(own)) return ` ${own} `;
+      if (e instanceof HTMLImageElement) return ` ${e.alt ?? ''} `;
+      const inner = cs.visibility === 'hidden' ? Array.from(e.children).map(walk).join('') : Array.from(e.childNodes).map(walk).join('');
+      return cs.visibility === 'hidden' ? inner : `${pseudo(e, '::before')}${inner}${pseudo(e, '::after')}`;
+    };
+    return clean(walk(el).replace(/[-]/g, ''));
+  };
+  const accName = (el: Element): string => {
+    const by = el.getAttribute('aria-labelledby');
+    if (by) { const t = clean(by.split(/\s+/).map((id) => document.getElementById(id)?.textContent ?? '').join(' ')); if (t) return t; }
+    const lab = el.getAttribute('aria-label'); if (lab && clean(lab)) return clean(lab);
+    const role = el.getAttribute('role') ?? '';
+    const field = el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement && !/^(submit|button|reset|image)$/.test(el.type)) || NO_NAME_FROM_CONTENT.test(role) || (el as HTMLElement).isContentEditable;
+    if (el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) {
+      const ls = Array.from(el.labels ?? []).map((l) => clean(l.textContent ?? '')).join(' ').trim(); if (ls) return ls;
+      if (el instanceof HTMLInputElement) {
+        if (/^(submit|button|reset)$/.test(el.type)) return clean(el.value) || (el.type === 'submit' ? 'Submit' : el.type === 'reset' ? 'Reset' : clean(el.title));
+        if (el.type === 'image') return clean(el.alt || el.value || el.title);
+      }
+    }
+    if (field) return clean(el.getAttribute('title') || el.getAttribute('placeholder') || '');
+    const text = clean((el as HTMLElement).innerText ?? '') || nameFromContent(el); if (text) return text;
+    const img = el.querySelector('img[alt]:not([alt=""]), svg[aria-label], [role=img][aria-label]'); if (img) return clean(img.getAttribute('alt') || img.getAttribute('aria-label') || '');
+    const svgTitle = el.querySelector('svg title'); if (svgTitle && clean(svgTitle.textContent ?? '')) return clean(svgTitle.textContent ?? '');
+    return clean(el.getAttribute('title') || '');
+  };
+  rule('a.control-names', () => {
+    const shownCtrls = all.filter((el) => el.matches(ROLE_CONTROL) && shown(el));
+    const ctrls = shownCtrls.filter((el) => !(el as HTMLElement).closest('[aria-hidden=true], [inert]'));
+    // An open modal dialog that hides the rest of the page leaves only its own controls in the tree: measuring those
+    // would describe the dialog, not the page.
+    const modal = Array.from(document.querySelectorAll('[aria-modal=true], dialog[open]')).find((d) => shown(d) && (d.getAttribute('aria-modal') === 'true' || (d as HTMLDialogElement).matches(':modal')));
+    const hiddenCount = shownCtrls.length - ctrls.length;
+    if (modal && hiddenCount >= 3 && hiddenCount >= ctrls.length) throw new Error(`not measured: an open modal dialog (${say(modal)}) hid ${hiddenCount} of ${shownCtrls.length} controls from the accessibility tree when the page was measured`);
+    if (ctrls.length < 3) return null;
+    const bad = ctrls.filter((el) => !accName(el));
+    return { value: bad.length / ctrls.length, n: ctrls.length, evidence: bad.length ? top(bad).map((el) => `${say(el)} has no accessible name`) : [`all ${ctrls.length} controls have an accessible name`] };
+  });
+  rule('a.semantic-controls', () => {
+    // Clickable-looking elements (pointer cursor, outermost) that are neither a native control nor carry a control role:
+    // in the accessibility tree they are plain text or groups, so an agent reading it does not see something to act on.
+    let ok = 0;
+    const bad: Element[] = [];
+    for (const el of all) {
+      if (!shown(el)) continue;
+      if (el.matches(ROLE_CONTROL)) { ok++; continue; }
+      if (css(el).cursor !== 'pointer' || (el.parentElement && css(el.parentElement).cursor === 'pointer')) continue;
+      if (el.closest(ROLE_CONTROL) || el.querySelector(ROLE_CONTROL) || el.matches('label, iframe, video, audio')) continue;
+      // Only what receives the click counts: when a real control lies on top at the element's centre (a card's link
+      // stretched over its picture), the click reaches that control and the agent sees it.
+      // Off screen, elementFromPoint cannot tell, so look for a control within six levels up whose box covers the centre.
+      const r = el.getBoundingClientRect();
+      const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+      if (cx >= 0 && cy >= 0 && cx < innerWidth && cy < innerHeight) {
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && !el.contains(hit) && hit !== el && hit.closest(ROLE_CONTROL)) continue;
+      } else {
+        let covered = false;
+        for (let up = el.parentElement, i = 0; up && i < 6 && !covered; up = up.parentElement, i++) {
+          covered = Array.from(up.querySelectorAll(ROLE_CONTROL)).some((c) => { if (el.contains(c)) return false; const q = c.getBoundingClientRect(); return q.left <= cx && q.right >= cx && q.top <= cy && q.bottom >= cy && q.width * q.height >= r.width * r.height * 0.5; });
+        }
+        if (covered) continue;
+      }
+      bad.push(el);
+    }
+    if (ok + bad.length < 5) return null;
+    return { value: bad.length / (ok + bad.length), n: ok + bad.length, evidence: bad.length ? top(bad).map((el) => `${say(el)} looks clickable but has no control role`) : [`${ok} controls, none of them role-less`] };
+  });
+  rule('a.structured-data', () => {
+    const types: string[] = [];
+    let broken = 0;
+    for (const sc of Array.from(document.querySelectorAll('script[type="application/ld+json"]'))) {
+      try {
+        const walk = (v: unknown): void => { if (Array.isArray(v)) v.forEach(walk); else if (v && typeof v === 'object') { const o = v as Record<string, unknown>; if (o['@type']) types.push(...([] as unknown[]).concat(o['@type']).map((t) => String(t).replace(/\/+$/, '').split(/[/#:]/).pop() ?? '')); for (const k of Object.keys(o)) if (k !== '@type' && k !== '@context') walk(o[k]); } };
+        walk(JSON.parse(sc.textContent ?? ''));
+      } catch { broken++; }
+    }
+    for (const el of Array.from(document.querySelectorAll('[itemscope][itemtype]'))) types.push(...(el.getAttribute('itemtype') ?? '').trim().split(/\s+/).map((t) => t.replace(/\/+$/, '').split(/[/#]/).pop() ?? ''));
+    const uniq = [...new Set(types.filter(Boolean))];
+    return { value: uniq.length, evidence: [uniq.length ? `schema.org types: ${uniq.slice(0, 8).join(', ')}` : 'no JSON-LD or microdata', ...(broken ? [`${broken} JSON-LD block${broken === 1 ? '' : 's'} could not be parsed`] : [])] };
   });
 
   // ── Internationalisation

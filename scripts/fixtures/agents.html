@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Agent experience fixture</title>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"Product","name":"Trail jacket","offers":{"@type":"Offer","price":"120"}}</script>
+</head>
+<body>
+<main>
+  <h1>Trail jacket</h1>
+  <button>Add to cart</button>
+  <a href="#reviews">Reviews</a>
+  <label>Size <select><option>M</option></select></label>
+  <!-- No accessible name: an icon-only button with nothing an agent can read. -->
+  <button><svg width="16" height="16" viewBox="0 0 16 16"><path d="M2 2h12v12H2z"/></svg></button>
+  <!-- Clickable-looking, but no control role: the accessibility tree shows text. -->
+  <div style="cursor:pointer" onclick="void 0">Save for later</div>
+  <!-- Fields take their name from labels, not from what they contain: both are unnamed. -->
+  <select id="qty"><option>1</option><option>2</option></select>
+  <textarea id="note">Gift wrap please</textarea>
+  <!-- A submit button with no value is named "Submit" by the browser: named. -->
+  <form onsubmit="return false"><input type="submit"></form>
+  <!-- A clickable image outside any link: no control role. -->
+  <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" width="40" height="40" alt="Zoom" style="cursor:pointer" onclick="void 0">
+  <!-- A card whose link is stretched over its picture: the decorative overlay has a pointer, but the click reaches the link. -->
+  <article style="position:relative;width:200px;height:120px">
+    <div class="overlay" style="position:absolute;inset:0;cursor:pointer;background:#eee"></div>
+    <a href="#story" style="position:absolute;inset:0;z-index:1">Story headline</a>
+  </article>
+  <!-- The same card far below the first screen: the check cannot use elementFromPoint there. -->
+  <article style="position:relative;width:200px;height:120px;margin-top:2400px">
+    <div class="overlay-far" style="position:absolute;inset:0;cursor:pointer;background:#eee"></div>
+    <a href="#story2" style="position:absolute;inset:0;z-index:1">Second story</a>
+  </article>
+  <!-- Named by CSS generated content (a back-link whose text is drawn by ::after): named. -->
+  <style>.backlink .t{display:none}.backlink::after{content:"a"}.icon-font::before{content:"\e900"}</style>
+  <a href="#cite" class="backlink" id="backlink"><span class="t">2</span></a>
+  <!-- An icon-font glyph is not a name: unnamed. -->
+  <button class="icon-font" id="iconfont"></button>
+  <!-- Off screen in a content-visibility:auto section, where innerText is empty: still named. -->
+  <div style="content-visibility:auto;contain-intrinsic-size:auto 40px;margin-top:3000px"><a href="#far" id="cvlink"><p><span>Far card</span></p></a></div>
+  <!-- Text inside a visibility:hidden child is not a name: unnamed. -->
+  <a href="#hid" id="hiddentext"><span style="visibility:hidden">Hidden</span></a>
+  <div itemscope itemtype="https://schema.org/Event https://schema.org/Thing"><span itemprop="name">Launch</span></div>
+</main>
+</body>
+</html>

@@ -66,7 +66,12 @@ async function pool(count: number, size: number, fn: (i: number) => Promise<void
   await Promise.all(Array.from({ length: Math.min(size, count) }, async () => { while (next < count) await fn(next++); }));
 }
 
-interface Guarded { page: Page; close: () => Promise<void>; blocked: string[]; left: () => boolean; /** Requests the page tried after it was cut off. */ tried: { at: number; type: string; url: string }[] }
+interface Guarded { page: Page; close: () => Promise<void>; blocked: string[]; left: () => boolean; /** Whether the loaded document was replaced (a reload or a navigation to the same address). */ replaced: () => Promise<boolean>; /** Requests the page tried after it was cut off. */ tried: { at: number; type: string; url: string }[] }
+
+/** A control under test that reloads or replaces the page cannot be measured: skip it instead of failing the probe. */
+async function unlessReplaced(g: Guarded, fn: () => Promise<void>): Promise<void> {
+  try { await fn(); } catch (e) { if (g.left() || (await g.replaced())) return; throw e; }
+}
 
 /** Open the page in a throwaway context, guarded from the first request and cut off from the network once loaded. */
 async function guarded(browser: Browser, url: string, settle: number, sink: string[], hold = 0): Promise<Guarded> {
@@ -108,15 +113,28 @@ async function guarded(browser: Browser, url: string, settle: number, sink: stri
       }
       void req.continue().catch(() => {});
     });
-    // A copy served from the run's cache needs no wait for the network to go quiet.
-    await page.goto(url, { waitUntil: cache.size ? 'load' : 'networkidle2', timeout: 45000 }).catch((e) => { if (!/timeout/i.test(String(e))) throw e; });
+    if (!cache.size) await page.goto(url, { waitUntil: 'networkidle2', timeout: 45000 }).catch((e) => { if (!/timeout/i.test(String(e))) throw e; });
+    else {
+      // A copy served from the run's cache waits for the load event or for the network to go quiet, whichever comes
+      // first, at most 15 s: on pages whose load event never fires (a request that hangs), waiting for it alone cost
+      // every copy its full timeout and ran the probes past their limit (edition.cnn.com in the retest).
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch((e) => { if (!/timeout/i.test(String(e))) throw e; });
+      await Promise.race([
+        page.waitForFunction(() => document.readyState === 'complete', { timeout: 15000 }).catch(() => {}),
+        page.waitForNetworkIdle({ idleTime: 500, concurrency: 2, timeout: 15000 }).catch(() => {}),
+      ]);
+    }
     await sleep(settle);
     armed = true;
     await page.setOfflineMode(true);
     const home = page.url().split('#')[0];
     // Transitions would be caught half-way when styles are read straight after an event.
     await page.addStyleTag({ content: '*, *::before, *::after { transition: none !important; }' }).catch(() => {});
-    return { page, close, blocked, tried, left: () => page.url().startsWith('chrome-error:') || page.url().split('#')[0] !== home };
+    // A mark on the loaded document: if it is gone later, the page was reloaded or replaced.
+    const token = Math.random().toString(36).slice(2);
+    await page.evaluate((t) => { (window as unknown as { __lbxDoc: string }).__lbxDoc = t; }, token).catch(() => {});
+    const replaced = () => page.evaluate(() => (window as unknown as { __lbxDoc?: string }).__lbxDoc).then((t) => t !== token, () => true);
+    return { page, close, blocked, tried, replaced, left: () => page.url().startsWith('chrome-error:') || page.url().split('#')[0] !== home };
   } catch (e) {
     await close();
     throw e;
@@ -241,7 +259,7 @@ async function responses(browser: Browser, url: string, settle: number, sink: st
   const results: { say: string; ms: number | null; away: boolean }[] = [];
   await pool(count, 1, async (n) => {
     const g = await guarded(browser, url, Math.min(settle, 800), sink);
-    try {
+    try { await unlessReplaced(g, async () => {
       await g.page.evaluate(HELPERS);
       const found = (await g.page.evaluate(`((n) => {
         const el = (${pickToggles.toString()})()[n];
@@ -268,7 +286,7 @@ async function responses(browser: Browser, url: string, settle: number, sink: st
       if (g.left()) { results.push({ say: found, ms: null, away: true }); return; }
       const t = await g.page.evaluate(() => { const w = window as unknown as { __lbxT0: number; __lbxT1: number }; return w.__lbxT0 && w.__lbxT1 ? w.__lbxT1 - w.__lbxT0 : null; });
       results.push({ say: found, ms: t === null ? null : Math.round(t), away: false });
-    } finally { await g.close(); }
+    }); } finally { await g.close(); }
   });
   const judged = results.filter((r) => !r.away);
   if (!judged.length) return null;
@@ -329,7 +347,7 @@ async function busy(browser: Browser, url: string, settle: number, sink: string[
   const results: { say: string; fetched: boolean; away: boolean; sign: string; ms: number | null }[] = [];
   await pool(count, 3, async (n) => {
     const g = await guarded(browser, url, Math.min(settle, 800), sink, HOLD);
-    try {
+    try { await unlessReplaced(g, async () => {
       await g.page.evaluate(HELPERS);
       const found = (await g.page.evaluate(`((n) => {
         const el = (${pickBusy.toString()})()[n];
@@ -356,7 +374,7 @@ async function busy(browser: Browser, url: string, settle: number, sink: string[
         await sleep(100);
       }
       results.push({ say: found, fetched: true, away: false, sign, ms });
-    } finally { await g.close(); }
+    }); } finally { await g.close(); }
   });
   const judged = results.filter((r) => r.fetched);
   if (!judged.length) return null;
@@ -390,7 +408,7 @@ async function escape(browser: Browser, url: string, settle: number, sink: strin
   const opened: { say: string; closed: boolean; returned: boolean }[] = [];
   await pool(count, 3, async (i) => {
     const g = await guarded(browser, url, Math.min(settle, 800), sink);
-    try {
+    try { await unlessReplaced(g, async () => {
       await g.page.evaluate(HELPERS);
       const say = (await g.page.evaluate(`((n) => {
         const el = (${pickTriggers.toString()})()[n];
@@ -432,7 +450,7 @@ async function escape(browser: Browser, url: string, settle: number, sink: strin
       const after = await state();
       const closed = !(after.expanded || after.layers || (open.controlledShown && after.controlledShown));
       opened.push({ say, closed, returned: closed && after.focusOnTrigger });
-    } finally { await g.close(); }
+    }); } finally { await g.close(); }
   });
   if (!opened.length) return { 'h3.escape': null, 'h3.focus-return': null };
   const closed = opened.filter((o) => o.closed);
@@ -465,7 +483,7 @@ async function forms(browser: Browser, url: string, settle: number, sink: string
   const out: { say: string; shown: boolean | null; placed: boolean; kept: boolean | null; how: string; texts: string[] }[] = [];
   await pool(count, 3, async (i) => {
     const g = await guarded(browser, url, Math.min(settle, 800), sink);
-    try {
+    try { await unlessReplaced(g, async () => {
       await g.page.evaluate(HELPERS);
       const say = (await g.page.evaluate(`((n) => {
         const form = (${pickForms.toString()})()[n];
@@ -526,7 +544,7 @@ async function forms(browser: Browser, url: string, settle: number, sink: string
       const shown = res.native > 0 || res.invalid > 0 || res.fresh.length > 0;
       const how = res.native > 0 ? 'the browser\'s own validation message' : res.fresh.length ? `new text: "${res.fresh.join('" · "')}"` : res.invalid ? 'fields marked aria-invalid' : tried ? 'nothing on the page; the form tried to send (the request was blocked), so it may check on the server' : 'nothing';
       out.push({ say, shown: !shown && tried ? null : shown, placed: res.native > 0 || res.placed, kept: res.kept, how, texts: res.fresh });
-    } finally { await g.close(); }
+    }); } finally { await g.close(); }
   });
   const judged = out.filter((o) => o.shown !== null);
   const withErr = judged.filter((o) => o.shown);
