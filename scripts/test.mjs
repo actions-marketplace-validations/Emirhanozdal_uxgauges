@@ -9,7 +9,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { krippendorffAlpha, spearman, matchProblems, spearmanBrown, disattenuate, ppiMean, zFor } from './stats.mjs';
 import { analyse, markdown } from './agreement.mjs';
-import { runProbes, audit, RULES, scoreRule, judge, judgedRules, buildReport, toMarkdown } from '../dist/index.mjs';
+import { runProbes, audit, RULES, scoreRule, judge, judgedRules, buildReport, toMarkdown, toHtml, findings } from '../dist/index.mjs';
 
 let failed = 0;
 const check = (name, fn) => { try { fn(); console.log(`ok   ${name}`); } catch (e) { failed++; console.log(`FAIL ${name}: ${e.message}`); } };
@@ -341,9 +341,37 @@ try {
     check('i18n: the text is put back after the expansion test', () => assert.ok(!/xx/.test(JSON.stringify(tr['h4.button-styles'].evidence)) && !/Subscribex/.test(sh('l.contrast'))));
     check('forms and menus: label position, form length and choices are reported', () => { assert.equal(tr['h5.label-position'].value, 0, sh('h5.label-position')); assert.equal(tr['h5.form-length'].value, 2, sh('h5.form-length')); assert.equal(tr['h6.choices'].value, 3, sh('h6.choices')); });
   }
+  // Behaviour: dead clicks, controls that do nothing, false floors and script errors, against a clean twin of the page.
+  {
+    const bhRep = await audit(base + 'behaviour.html', { settle: 300, mobile: false, pages: false, visual: true });
+    const bh = byId(bhRep);
+    const ok = byId(await audit(base + 'behaviour-ok.html', { settle: 300, mobile: false, pages: false }));
+    const s = (r, id) => `${r[id].status} ${r[id].value} ${r[id].error ?? ''} | ${r[id].evidence.join(' | ')}`;
+    check('behaviour: text styled like the links and a box styled like the buttons are found; a heading in the link colour is not', () => { assert.equal(bh['h4.false-affordance'].value, 2, s(bh, 'h4.false-affordance')); assert.ok(/#fakelink/.test(s(bh, 'h4.false-affordance')) && /#fakebtn/.test(s(bh, 'h4.false-affordance')) && !/#brandheading/.test(s(bh, 'h4.false-affordance'))); assert.equal(ok['h4.false-affordance'].value, 0, s(ok, 'h4.false-affordance')); });
+    check('behaviour: a button that changes nothing is found, a toggle that opens its panel is not', () => { assert.ok(/#deadbtn/.test(s(bh, 'h1.no-response')) && !/#toggle/.test(bh['h1.no-response'].evidence.join(' ')), s(bh, 'h1.no-response')); assert.equal(ok['h1.no-response'].value, 0, s(ok, 'h1.no-response')); });
+    check('behaviour: a first screen ending in an empty band is a false floor, one with a block across its bottom is not', () => { assert.equal(bh['h8.false-floor'].value, 1, s(bh, 'h8.false-floor')); assert.equal(ok['h8.false-floor'].value, 0, s(ok, 'h8.false-floor')); });
+    check('visual: the dead button, the look-alikes and the empty band are placed on the picture, the working toggle is not', () => {
+      const v = bhRep.visual; assert.ok(v && /^data:image\/jpeg;base64,/.test(v.image) && v.height > 900, 'no picture');
+      const at = (id) => JSON.stringify(v.marks[id] ?? []);
+      assert.equal(v.marks['h1.no-response']?.length, 1, at('h1.no-response'));
+      assert.equal(v.marks['h4.false-affordance']?.length, 2, at('h4.false-affordance'));
+      const band = v.marks['h8.false-floor']?.[0]; assert.ok(band && band[1] < 900 && band[1] + band[3] > 900, at('h8.false-floor'));
+      assert.ok(v.attention.w === 96 && v.attention.v.length === v.attention.w * v.attention.h && Math.max(...v.attention.v) === 1, 'attention grid');
+      const html = toHtml(bhRep); assert.ok(html.includes('Every control does something') && html.includes('"b":[[') && html.split('</script>').length === 2, 'html');
+      assert.equal(findings(bhRep)[0].r.status, 'fail');
+    });
+    check('behaviour: an uncaught script error is counted, with its message', () => { assert.equal(bh['p.script-errors'].value, 1, s(bh, 'p.script-errors')); assert.ok(/notDefinedAnywhere/.test(s(bh, 'p.script-errors'))); assert.equal(ok['p.script-errors'].value, 0, s(ok, 'p.script-errors')); });
+  }
   // Regressions from the code review: CSP, reCAPTCHA, decorative layers, ×, checkboxes, % radii, prose, input buttons, transitions.
   const rv = await audit(base + 'review.html', { settle: 300 });
   const r = byId(rv);
+  {
+    // The frozen public surface (docs/stability.md): within a major version nothing listed in surface.json may go.
+    const { surface, reportFields, missing } = await import('./surface.mjs');
+    if (process.env.WRITE_SURFACE) { const f = JSON.parse(readFileSync('surface.json', 'utf8')); f.report = [...new Set([...(f.report ?? []), ...reportFields(rv)])].sort(); writeFileSync('surface.json', `${JSON.stringify(f, null, 2)}\n`); }
+    const gone = missing(JSON.parse(readFileSync('surface.json', 'utf8')), await surface(rv));
+    check('surface: rule ids, report fields, CLI options, MCP inputs, Action inputs and exports in surface.json are all still there', () => assert.deepEqual(gone, []));
+  }
   check('review: pixel rules run under a strict CSP', () => assert.ok(r['h8.contour-density'].value !== undefined, `${r['h8.contour-density'].status} ${r['h8.contour-density'].error ?? ''}`));
   check('review: a reCAPTCHA form is not a bot wall', () => assert.ok(rv.heuristics.length));
   check('review: × closes the dialog', () => assert.equal(r['h3.dialog-close'].status, 'pass', r['h3.dialog-close'].evidence.join(' | ')));

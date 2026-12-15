@@ -2,8 +2,10 @@ export { RULES, PLANNED, HEURISTICS, CATALOG_VERSION, VALIDATED } from './catalo
 export type { Rule, Planned, HeuristicId, Basis, Kind, Method } from './catalog';
 export type { Measurement, Measured, Raw, AxeSummary, MeasureOptions } from './measure';
 export { buildReport, scoreRule, toMarkdown, medianReport } from './report';
-export type { Report, RuleResult, HeuristicResult, Status } from './report';
+export type { Report, RuleResult, HeuristicResult, Status, Visual } from './report';
+export { toHtml, findings, attentionOf } from './report-html';
 export { audit, pageScript, BlockedError, LAUNCH_ARGS, robotsDisallows } from './audit';
+export { attentionMap, cellFeatures, decodePng } from './attention';
 export { readSession, parseHeaders, type Session, type LoginScript } from './session';
 export type { AuditOptions } from './audit';
 export { judge, judgedRules } from './judge';
@@ -15,7 +17,7 @@ export type { CiConfig, IgnoreEntry, IgnoreOutcome, GateResult, Diff, Change } f
 export { FIXES } from './fixes';
 export { init, check } from './agents';
 export type { InitOptions, InitResult, CheckOptions, CheckResult } from './agents';
-export { analyzePng, backgroundLuminance } from './pixels-node';
+export { analyzePng, attentionPng, backgroundLuminance } from './pixels-node';
 export { fixPlan, fixPlanMarkdown } from './plan';
 export type { FixPlan, FixTask } from './plan';
 export { TOOLS as MCP_TOOLS, callTool } from './mcp';

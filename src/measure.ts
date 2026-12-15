@@ -14,6 +14,10 @@ export interface Raw {
   n?: number;
   /** For judged rules in a robustness audit: whether the answer held when reworded, padded and asked of a second model. */
   robust?: boolean;
+  /** For probe rules: the controls at fault, named as in the evidence, so a host can place them on the page. */
+  at?: string[];
+  /** Areas of the page the evidence is about, [x, y, w, h] in page pixels, where no one element is (an empty band). */
+  regions?: number[][];
 }
 /** null: the rule does not apply to this page (no forms, no navigation). */
 export type Measured = Record<string, Raw | null>;
@@ -59,6 +63,21 @@ export function highlight(ruleId?: string): number {
   return els.length;
 }
 
+/** Where the elements behind each rule's evidence are, in page pixels [x, y, w, h], and where the controls are, named as the probes name them. */
+export function boxes(): { marks: Record<string, number[][]>; controls: { say: string; box: number[] }[]; width: number; height: number } {
+  const box = (el: Element) => { const r = el.getBoundingClientRect(); return r.width >= 2 && r.height >= 2 ? [Math.round(r.left + scrollX), Math.round(r.top + scrollY), Math.round(r.width), Math.round(r.height)] : null; };
+  const marks: Record<string, number[][]> = {};
+  for (const [id, els] of lastMarks) { const b = els.filter((e) => e.isConnected).map(box).filter((x): x is number[] => !!x); if (b.length) marks[id] = b; }
+  const clean = (s: string) => s.replace(/\s+/g, ' ').trim();
+  // The same name the interaction probes give a control in their evidence, so probe results can be placed on the page.
+  const say = (el: HTMLElement) => { const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.') : ''; const t = clean(el.innerText || (el as HTMLInputElement).value || el.getAttribute('aria-label') || '').slice(0, 40); return el.tagName.toLowerCase() + (el.id ? '#' + el.id : cls ? '.' + cls : '') + (t ? ' "' + t + '"' : ''); };
+  const controls: { say: string; box: number[] }[] = [];
+  for (const el of Array.from(document.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, summary, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=switch], [tabindex]:not([tabindex="-1"]), [onclick]')).slice(0, 1500)) {
+    const b = box(el); if (b) controls.push({ say: say(el), box: b });
+  }
+  return { marks, controls, width: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight };
+}
+
 export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureOptions = {}): Promise<Measurement> {
   const t0 = performance.now();
   // The performance timeline of the load, read before anything here adds work to it.
@@ -73,6 +92,26 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
     try { axe = await window.axe.run(document, { runOnly: { type: 'tag', values: WCAG_TAGS }, rules: { 'target-size': { enabled: true }, 'label-content-name-mismatch': { enabled: true } }, elementRef: false }); }
     catch (e) { axeError = e instanceof Error ? e.message : String(e); }
   } else axeError = 'axe-core is not loaded in the page';
+  // Media playing with sound on: listen for 400 ms to tell a silent audio track from sound. Only media from this origin
+  // (or served for cross-origin use) can be listened to; the rest is taken to have sound. The audio still reaches the
+  // speakers through the same graph.
+  const quiet = new Set<HTMLMediaElement>();
+  if (at === 'desktop') {
+    const playing = Array.from(document.querySelectorAll<HTMLMediaElement>('video, audio')).filter((md) => !md.paused && !md.muted && md.volume > 0);
+    const readable = (md: HTMLMediaElement) => { try { return new URL(md.currentSrc, location.href).origin === location.origin || !!md.crossOrigin; } catch { return false; } };
+    if (playing.some(readable)) {
+      try {
+        const ctx = new AudioContext();
+        await ctx.resume().catch(() => {});
+        const taps = playing.filter(readable).map((md) => { const src = ctx.createMediaElementSource(md); const an = ctx.createAnalyser(); an.fftSize = 2048; src.connect(an); an.connect(ctx.destination); return { md, an, peak: 0 }; });
+        for (let i = 0; i < 8; i++) {
+          await new Promise((r) => setTimeout(r, 50));
+          for (const t of taps) { const buf = new Float32Array(t.an.fftSize); t.an.getFloatTimeDomainData(buf); for (const v of buf) t.peak = Math.max(t.peak, Math.abs(v)); }
+        }
+        if (ctx.state === 'running') for (const t of taps) if (t.peak < 0.001) quiet.add(t.md);
+      } catch { /* no Web Audio: every playing media counts as sound */ }
+    }
+  }
   const sx = scrollX, sy = scrollY;
   scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
   const W = innerWidth, H = innerHeight;
@@ -385,7 +424,9 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
     // pause, stop or mute it (native controls, or a button for it next to the media).
     const span = (md: HTMLMediaElement) => { const f = /#t=([\d.]*),([\d.]+)/.exec(md.currentSrc); return f ? Number(f[2]) - Number(f[1] || 0) : md.duration; };
     const control = (md: HTMLMediaElement) => md.controls || [md.parentElement, md.parentElement?.parentElement].some((box) => box && Array.from(box.querySelectorAll('button, [role=button]')).some((b) => /pause|stop|mute|sound off|duraklat|durdur|sessiz|sesi kapat/i.test(`${(b as HTMLElement).innerText} ${b.getAttribute('aria-label') ?? ''} ${b.id} ${typeof b.className === 'string' ? b.className : ''}`)));
-    const loud = media.filter((md) => !md.paused && !md.muted && md.volume > 0 && !(Number.isFinite(span(md)) && span(md) <= 3) && !control(md));
+    // A video with no audio track, or whose audio was heard to be silent (measured above), plays without sound.
+    const silent = (md: HTMLMediaElement) => { const v = md as HTMLMediaElement & { webkitAudioDecodedByteCount?: number; webkitVideoDecodedByteCount?: number }; return quiet.has(md) || (md instanceof HTMLVideoElement && v.webkitAudioDecodedByteCount === 0 && (v.webkitVideoDecodedByteCount ?? 0) > 0); };
+    const loud = media.filter((md) => !md.paused && !md.muted && md.volume > 0 && !silent(md) && !(Number.isFinite(span(md)) && span(md) <= 3) && !control(md));
     return { value: loud.length, n: media.length, evidence: top(loud).map(say) };
   });
 
@@ -504,6 +545,50 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
     // different items: that is not inconsistency. Two or so places for one name is.
     const bad = repeated.filter(([n, d]) => d.size > 1 && !(d.size >= 3 && links.filter((a) => linkName(a) === n).length <= d.size + 1));
     return { value: bad.length / repeated.length, n: repeated.length, evidence: top(bad).map(([n, d]) => `"${n}" leads to ${d.size} places: ${[...d].slice(0, 3).join(', ')}`) };
+  });
+  rule('h4.false-affordance', () => {
+    // Where visitors click and nothing happens: text styled exactly like this page's links, and boxes styled exactly like
+    // its buttons, that are neither. Only the page's own look counts, so a coloured heading on a page whose links are
+    // another colour is not flagged. A pointer cursor means the element is meant to be clicked (a.semantic-controls).
+    const CTRL = 'a[href], button, input, select, textarea, summary, label, [onclick], [tabindex]:not([tabindex="-1"]), [contenteditable=true], [role=button], [role=link], [role=tab], [role=menuitem], [role=option], [role=checkbox], [role=radio], [role=switch], [role=combobox]';
+    const ownText = (el: Element) => clean(Array.from(el.childNodes).filter((n) => n.nodeType === 3).map((n) => (n as Text).data).join(''));
+    // A link look counts only where it sets links apart from the text around them, as WCAG asks of links in running
+    // text: an underline the text lacks, or a colour at least 3:1 from it.
+    const cr = (a: string, b: string) => { const x = rgba(a), y = rgba(b); if (!x || !y) return 1; const p = lum(x), q = lum(y); return (Math.max(p, q) + 0.05) / (Math.min(p, q) + 0.05); };
+    const apart = (el: Element, around: Element) => { const s = css(el), t = css(around); return (s.textDecorationLine.includes('underline') && !t.textDecorationLine.includes('underline')) || cr(s.color, t.color) >= 3; };
+    const tally = <T>(xs: T[]) => [...xs.reduce((m, x) => m.set(x, (m.get(x) ?? 0) + 1), new Map<T, number>())].sort((a, b) => b[1] - a[1])[0];
+    // Links inside running text that stand out from it: their colour and decoration are what the page has taught
+    // visitors a link looks like.
+    const inText = links.filter((a) => { const para = a.closest('p, li, td, dd, blockquote'); return !!para && clean(a.innerText).length >= 2 && !a.querySelector('img, svg') && apart(a, para); });
+    const linkSig = (el: Element) => { const s = css(el); return `${s.color}|${s.textDecorationLine.includes('underline') ? 'u' : ''}`; };
+    const lt = inText.length >= 3 ? tally(inText.map(linkSig)) : undefined;
+    const linkLook = lt && lt[1] >= Math.max(3, inText.length * 0.5) ? lt[0] : null;
+    const linkDistinct = !!linkLook;
+    const btns = buttonLike.filter((b) => (rgba(css(b).backgroundColor)?.[3] ?? 0) > 0.5);
+    const btnSig = (el: Element) => { const s = css(el); return `${s.backgroundColor}|${s.borderTopLeftRadius}|${s.color}`; };
+    const bt = btns.length >= 2 ? tally(btns.map(btnSig)) : undefined;
+    const btnLook = bt && bt[1] >= 2 ? bt[0] : null;
+    const btnH = btns.length ? btns.map((b) => b.getBoundingClientRect().height).sort((a, b) => a - b)[Math.floor(btns.length / 2)] : 0;
+    if (!linkDistinct && !btnLook) return null;
+    const bad: string[] = [];
+    let looked = 0;
+    for (const el of all) {
+      if (!shown(el) || el.matches(CTRL) || el.closest(CTRL) || el.querySelector(CTRL) || css(el).cursor === 'pointer') continue;
+      if (el.matches('h1, h2, h3, h4, h5, h6, svg, svg *, img, nav *')) continue;
+      const text = ownText(el);
+      if (text.length < 2) continue;
+      looked++;
+      const parent = el.parentElement;
+      // Only words inside running text: an inline element whose parent has text of its own around it, as a link sits in a sentence.
+      const inSentence = !!parent && css(el).display.startsWith('inline') && /[\p{L}\p{N}]/u.test(Array.from(parent.childNodes).filter((n) => n.nodeType === 3).map((n) => (n as Text).data).join(''));
+      if (linkDistinct && inSentence && linkSig(el) === linkLook && apart(el, parent!) && text.length <= 80) {
+        bad.push(`${say(el)} ("${text.slice(0, 40)}") is styled like this page's links but is not one`);
+      } else if (btnLook && btnSig(el) === btnLook && text.length <= 40) {
+        const h = el.getBoundingClientRect().height;
+        if (h >= btnH * 0.6 && h <= btnH * 1.6) bad.push(`${say(el)} ("${text.slice(0, 40)}") is styled like this page's buttons but is not one`);
+      }
+    }
+    return { value: bad.length, n: looked, evidence: bad.length ? top(bad) : [`no text styled like this page's ${[linkDistinct ? 'links' : '', btnLook ? 'buttons' : ''].filter(Boolean).join(' or ')} outside them`] };
   });
   rule('h4.headings', () => {
     const hs = all.filter((e) => /^H[1-6]$/.test(e.tagName) && shown(e));
@@ -666,7 +751,27 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
       ?? all.find((el) => el.matches('a, button, [role=button]') && shown(el) && /^(search|ara|arama|suche|rechercher|buscar|cerca)(?![\p{L}\p{N}])/iu.test(nameOf(el)));
     return { value: found ? 1 : 0, n: internal.size, evidence: [found ? say(found) : `no search on a page linking to ${internal.size} pages of the site`] };
   });
-  rule('h7.bypass', () => axeYes('bypass'));
+  rule('h7.bypass', () => {
+    // WCAG 2.4.1: a way past repeated blocks to the main content. A main landmark, a heading, a skip link to a target on
+    // the page, or a control that hides the block each give one; a page whose main content comes before any link needs
+    // none. axe-core leaves many of these cases to a person ("needs review"), so they are decided here.
+    if (!(document.documentElement instanceof HTMLHtmlElement)) return null;
+    const ax = axeRule('bypass');
+    if (ax.fail) return { value: 0, evidence: axeWhere(ax.fail) };
+    const ways: string[] = [];
+    if (document.querySelector('main, [role=main]')) ways.push('a main landmark');
+    if (document.querySelector('h1, h2, h3, h4, h5, h6, [role=heading]')) ways.push('headings');
+    const skip = Array.from(document.querySelectorAll<HTMLAnchorElement>('a[href^="#"]')).find((a) => { const id = decodeURIComponent(a.getAttribute('href')!.slice(1)); return !!id && !!document.getElementById(id); });
+    if (skip) ways.push(`a link to a place on the page (${say(skip)})`);
+    const hider = Array.from(document.querySelectorAll('button, a[href], [role=button]')).find((b) => /skip|jump|hide|toggle|collapse|atla|gizle/i.test(clean((b as HTMLElement).innerText || b.getAttribute('aria-label') || '')));
+    if (hider) ways.push(`a control that skips or hides a block (${say(hider)})`);
+    if (ways.length) return { value: 1, evidence: [`a way past repeated blocks: ${ways.join(', ')}`] };
+    // No way past: fine only when the main content comes before the first link or control.
+    const focusable = document.querySelector('a[href], button, input:not([type=hidden]), select, textarea, [tabindex]:not([tabindex="-1"])');
+    const firstText = textItems.find((t) => t.chars >= 40);
+    if (!focusable || !firstText || (focusable.compareDocumentPosition(firstText.el) & Node.DOCUMENT_POSITION_PRECEDING)) return { value: 1, evidence: ['the main content comes before any link or control, so there is nothing to bypass'] };
+    return { value: 0, evidence: [`${say(focusable)} and what follows it come before the main content, with no landmark, heading or skip link to get past them`] };
+  });
   rule('h7.pointer-only', () => {
     const native = 'a[href], button, input, select, textarea, label, summary, iframe, video, audio, [tabindex], [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=radio], [role=option], [role=switch], [role=slider], [contenteditable]';
     let ok = 0;
@@ -747,6 +852,35 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
     const list = [...moving].filter((el, _i, l) => !l.some((o) => o !== el && o.contains(el)));
     return { value: list.length, evidence: top(list).map(say) };
   });
+  rule('h8.false-floor', () => {
+    // A first screen that ends in an empty band looks finished: visitors stop scrolling although the page goes on.
+    // Content is text, images, media, controls and large background images; fixed and sticky layers do not scroll and
+    // are left out. Measured at the top of the page.
+    const pageH = Math.max(document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0);
+    if (pageH < H * 1.5) return null;
+    const y0 = scrollY;
+    const floating = (el: Element) => { for (let e: Element | null = el; e && e !== document.body; e = e.parentElement) { const p = css(e).position; if (p === 'fixed' || p === 'sticky') return true; } return false; };
+    const boxes: { top: number; bottom: number; el: Element }[] = [];
+    for (const el of all) {
+      if (!shown(el)) continue;
+      const s = css(el);
+      const own = Array.from(el.childNodes).some((n) => n.nodeType === 3 && (n as Text).data.trim());
+      const media = el.matches('img, video, canvas, iframe, picture, svg, input, select, textarea, button');
+      const r = el.getBoundingClientRect();
+      const bg = s.backgroundImage !== 'none' && r.width * r.height > 40000;
+      if (!own && !media && !bg) continue;
+      if (el.matches('svg *') || (media && r.width * r.height < 400) || floating(el)) continue;
+      boxes.push({ top: r.top + y0, bottom: r.bottom + y0, el });
+    }
+    const lo = H * 0.92, hi = H * 1.12;
+    const crossing = boxes.filter((b) => b.bottom > lo && b.top < hi);
+    const below = boxes.some((b) => b.top >= hi);
+    if (!below) return null;
+    if (crossing.length) return { value: 0, evidence: [`${say(crossing[0].el)} reaches across the bottom of the first screen`] };
+    const above = boxes.filter((b) => b.bottom <= lo).sort((a, b) => b.bottom - a.bottom)[0];
+    const next = boxes.filter((b) => b.top >= hi).sort((a, b) => a.top - b.top)[0];
+    return { value: 1, regions: [[0, Math.round(above?.bottom ?? 0), W, Math.round(next.top - (above?.bottom ?? 0))]], evidence: [`nothing between ${Math.round(above?.bottom ?? 0)}px and ${Math.round(next.top)}px: the first screen (${H}px) ends in empty space and the page goes on to ${Math.round(pageH)}px`] };
+  });
   rule('h8.overlays', () => {
     const fixed = all.filter((el) => shown(el) && isLayer(el) && inFold(el.getBoundingClientRect())).filter((el, _i, l) => !l.some((o) => o !== el && o.contains(el)));
     const cols = 40, rows = 80, cw = W / cols, ch = H / rows;
@@ -790,6 +924,9 @@ export async function measure(at: 'desktop' | 'mobile' | 'zoom', _opts: MeasureO
   const rgbOfHex = (h: string) => { const v = h.replace('#', ''); const full = v.length === 3 ? v.split('').map((c) => c + c).join('') : v.slice(0, 6); return [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16)); };
   rule('l.contrast', () => {
     const r = axeShare('color-contrast');
+    // Text with no letters or digits (rules, decoration) says nothing in a language: WCAG's contrast minimum does not
+    // cover it, so a page with only such text passes rather than having nothing to check.
+    if (!r && textItems.length && textItems.every((t) => !/[\p{L}\p{N}]/u.test(t.nodes.map((n) => n.data).join('')))) return { value: 0, n: 0, evidence: ['the only visible text has no letters or digits, which the contrast minimum does not cover'] };
     if (!r) return r;
     const { fail } = axeRule('color-contrast');
     const fixes = (fail?.nodes ?? []).slice(0, 6).flatMap((n) => {
