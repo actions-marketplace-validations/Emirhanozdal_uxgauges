@@ -487,10 +487,64 @@ try {
     check('session: the "Log out" link in the navigation was never followed', () => assert.equal(hits.logout, 0));
     const stale = await audit(`${root}/app`, { settle: 200, mobile: false, probes: false, pages: false, session: { cookies: [{ name: 'sid', value: 'old', domain: '127.0.0.1', path: '/' }] } }).then(() => '', (e) => e.message);
     check('session: a session that no longer holds is reported, not measured', () => assert.match(stale, /did not hold/));
-    const byHeader = await audit(`${root}/api-app`, { settle: 200, mobile: false, probes: false, pages: false, session: { headers: { Authorization: 'Bearer t0k' } } }).then(() => 'ok', (e) => e.message);
+    const signedRep = await audit(`${root}/api-app`, { settle: 200, mobile: false, probes: false, pages: false, session: { headers: { Authorization: 'Bearer t0k' } } }).catch((e) => e);
+    const byHeader = signedRep instanceof Error ? signedRep.message : 'ok';
     check('session: a header session reaches a page that needs it', () => assert.equal(byHeader, 'ok'));
+    // The same page has no contact, about or privacy link: signed in those are reported, not scored; HTTPS still is.
+    const trust = (rep) => Object.fromEntries(rep.heuristics.find((h) => h.id === 'T').rules.map((r) => [r.rule.id, r.status]));
+    check('session: public-site trust rules are reported, not scored, when signed in', () => {
+      const t = trust(signedRep); assert.ok(['t.contact', 't.about', 't.privacy'].every((id) => t[id] === 'info'), JSON.stringify(t));
+      assert.ok(signedRep.notes.some((n) => /reported, not scored/.test(n)), 'note');
+    });
+    const publicRep = await audit(`${root}/login`, { settle: 200, mobile: false, probes: false, pages: false });
+    check('session: without one, the same trust rules are scored', () => { const t = trust(publicRep); assert.equal(t['t.contact'], 'fail', JSON.stringify(t)); });
     app.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+  {
+    // h6.menu-opens on a phone: a language picker (a select trigger with aria-expanded) comes before the menu button;
+    // the rule must click the menu button, not the picker, and find the hidden links shown
+    const site = createServer((req, res) => {
+      res.setHeader('content-type', 'text/html');
+      res.end(`<!doctype html><html lang="en"><head><title>Shop</title><meta name="viewport" content="width=device-width"></head><body><header><button role="combobox" aria-expanded="false" aria-controls="langs">English</button> <button id="menu" aria-expanded="false" aria-controls="nav">Menu</button><nav id="nav" style="display:none"><a href="/a">Shoes</a> <a href="/b">Bags</a> <a href="/c">Coats</a></nav></header><main><h1>Shop</h1><p>New in this week.</p></main>
+<script>const m = document.getElementById('menu'), n = document.getElementById('nav'); m.onclick = () => { const open = n.style.display === 'none'; n.style.display = open ? 'block' : 'none'; m.setAttribute('aria-expanded', String(open)); };</script></body></html>`);
+    });
+    await new Promise((r) => site.listen(0, '127.0.0.1', r));
+    const rep = await audit(`http://127.0.0.1:${site.address().port}/`, { settle: 200, mobile: true, probes: false, pages: false, pixels: false });
+    const menu = rep.heuristics.flatMap((h) => h.rules).find((r) => r.rule.id === 'h6.menu-opens');
+    check('h6.menu-opens: a language picker before the menu button is not clicked as the menu', () => assert.equal(menu?.status, 'pass', JSON.stringify(menu?.evidence)));
+    site.close();
+  }
+  {
+    // An app panel built the way Radix and shadcn build one: none of these is a problem, and each was once reported as one.
+    const site = createServer((req, res) => {
+      res.setHeader('content-type', 'text/html');
+      res.end(`<!doctype html><html lang="en"><head><title>Panel</title><meta name="viewport" content="width=device-width">
+<style>body{margin:0;font:16px sans-serif} .side{position:fixed;left:0;top:0;bottom:0;width:220px} main{margin-left:240px;padding:16px} #open{display:none} @media (max-width:700px){.side{display:none} main{margin-left:0} #open{display:inline-block}}</style></head><body>
+<header><button aria-haspopup="menu" aria-expanded="false">RA Retail analytics</button> <button id="open" aria-label="Open sidebar" aria-haspopup="dialog" aria-expanded="false" aria-controls="side">=</button></header>
+<div class="side" id="side" data-sidebar="sidebar"><a class="peer/menu-button" href="/">Acme Inc.</a><nav><a href="/overview">Overview</a> <a href="/details" aria-current="page">Details</a> <a href="/settings">Settings</a></nav></div>
+<main><h1>Details</h1><p>Usage for this workspace over the last thirty days, by team.</p>
+<form><p><button type="button" role="checkbox" aria-checked="false" id="digest"><svg width="12" height="12"></svg></button> <label for="digest">Weekly digest</label></p>
+<p><button type="button" role="checkbox" aria-checked="true" id="requests"><svg width="12" height="12"></svg></button> <label for="requests">Team join requests</label></p>
+<p><label for="birthyear">Birth year</label> <input type="number" id="birthyear" placeholder="1994"></p>
+<div><input placeholder="Filter tasks..."> <button type="button">View</button></div>
+<table><thead><tr><th>Team</th><th>Target</th></tr></thead><tbody><tr><td>Ops</td><td><input id="t1" aria-label="Ops target" value="40"></td></tr><tr><td>Sales</td><td><input id="t2" aria-label="Sales target" value="60"></td></tr></tbody></table>
+<button type="button">Save</button></form></main>
+<script>const o = document.getElementById('open'), s = document.getElementById('side'); o.onclick = () => { s.style.display = 'block'; o.setAttribute('aria-expanded', 'true'); };</script></body></html>`);
+    });
+    await new Promise((r) => site.listen(0, '127.0.0.1', r));
+    const rep = await audit(`http://127.0.0.1:${site.address().port}/team/details`, { settle: 200, mobile: true, probes: false, pages: false, pixels: false });
+    const at = (id, vp = 'desktop') => rep.heuristics.flatMap((h) => h.rules).find((r) => r.rule.id === id && r.rule.at === vp);
+    const stat = (id, vp) => { const r = at(id, vp); return `${r?.status} ${JSON.stringify(r?.evidence)}`; };
+    check('panel: buttons named by <label for> have an accessible name', () => assert.equal(at('a.control-names')?.status, 'pass', stat('a.control-names')));
+    check('panel: a labelled checkbox drawn as a button is not an icon-only control', () => assert.ok(!(at('h6.icon-only')?.evidence ?? []).some((e) => /checkbox|digest|requests/.test(e)), stat('h6.icon-only')));
+    check('panel: a sidebar is visible navigation, and "menu-button" in a class name is not a hamburger', () => assert.equal(at('h6.nav-visible')?.status, 'pass', stat('h6.nav-visible')));
+    check('panel: "Details" in the sidebar names a page, not a generic link', () => assert.ok(!(at('h6.link-purpose')?.evidence ?? []).some((e) => /Details/.test(e)), stat('h6.link-purpose')));
+    check('panel: a birth year as type=number is constrained', () => assert.notEqual(at('h5.constraints')?.status, 'fail', stat('h5.constraints')));
+    check('panel: a filter field and fields under a column header are not unlabelled', () => assert.ok(['pass', 'n/a', undefined].includes(at('h6.unlabelled-fields')?.status), stat('h6.unlabelled-fields')));
+    check('panel: a deep URL with the current page marked in the navigation needs no breadcrumbs', () => assert.equal(at('h6.breadcrumbs')?.status, 'pass', stat('h6.breadcrumbs')));
+    check('panel: on a phone the sidebar button is clicked, not the workspace dropdown before it', () => assert.equal(at('h6.menu-opens', 'mobile')?.status, 'pass', stat('h6.menu-opens', 'mobile')));
+    site.close();
   }
   check('H9 is measured on a page with a form', () => assert.notEqual(bad.heuristics.find((h) => h.id === 'H9').score, null));
 } finally { for (const r of hung) r.destroy(); server.closeAllConnections?.(); server.close(); }
